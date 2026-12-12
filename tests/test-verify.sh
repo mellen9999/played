@@ -80,6 +80,29 @@ assert_verify accept "muxer timestamp grumble is not corruption" "$TMP/full.opus
 
 stub_ffmpeg "[opus @ 0x1] Error decoding Opus frame: corrupted stream"
 assert_verify reject "a real decode error still rejects"          "$TMP/full.opus" 120
+
+# ffmpeg polls stdin for keystrokes while it runs. _verify_audio is called from a
+# loop that is reading candidate rows, so a decode slow enough to poll ate the
+# rows, took the "c" in "pick" as its command key and printed a prompt — which
+# read as a corrupt stream. one machine threw away over half its plays that way.
+# the stub does what ffmpeg does: it leaves stdin alone only when told -nostdin.
+cat > "$TMP/bin/ffmpeg" <<'STUB'
+#!/usr/bin/env bash
+for a in "$@"; do [[ "$a" == -nostdin ]] && exit 0; done
+if IFS= read -r -t 1 _; then
+  printf '\nEnter command: <target>|all <time>|-1 <command>[ <argument>]\n' >&2
+fi
+exit 0
+STUB
+chmod +x "$TMP/bin/ffmpeg"
+rows=$'pick\t69.4\tabc\t416\tsomeone\tsome title\npick\t69.2\tdef\t417\tother\tother title'
+left=$( { _verify_audio "$TMP/full.opus" 120 >/dev/null 2>&1 && echo accepted; cat; } <<< "$rows" )
+if [[ "$left" == "accepted"$'\n'"$rows" ]]; then
+  echo "  ok   decode check leaves the candidate rows on stdin alone"
+else
+  printf '  FAIL decode check read stdin\n        got:  %q\n' "$left"
+  exit 1
+fi
 rm -rf "$TMP/bin"
 
 echo "all verify tests passed"

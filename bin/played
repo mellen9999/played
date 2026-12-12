@@ -211,11 +211,11 @@ function key(s) {
 _history_has() {
   local uri="$1" artist="$2" title="$3"
   if [[ -n "$uri" && "$uri" != "unknown" ]]; then
-    awk -F'\t' -v u="$uri" '$1==u {found=1; exit} END{exit !found}' "$HISTORY_FILE" && return 0
+    awk -F'\t' -v u="$uri" '$1==u && $5!="error" && $5!="no-candidates" {found=1; exit} END{exit !found}' "$HISTORY_FILE" && return 0
   fi
   awk -F'\t' -v a="$artist" -v t="$title" "$_KEY_AWK"'
     BEGIN { ka = key(a); kt = key(t) }
-    key($2)==ka && key($3)==kt { found=1; exit }
+    $5!="error" && $5!="no-candidates" && key($2)==ka && key($3)==kt { found=1; exit }
     END { exit !found }' "$HISTORY_FILE"
 }
 
@@ -357,8 +357,11 @@ _verify_audio() {
   # the null muxer also grumbles about equal timestamps on perfectly good ogg
   # files — that is a muxing complaint, not a decode failure, so drop those
   # lines or healthy tracks get rejected and re-fetched forever.
+  # -nostdin: ffmpeg polls stdin for keystrokes while it runs. called from a
+  # `while read` loop it swallowed the remaining candidate rows, took the "c" in
+  # "pick" as its command key and printed a prompt — read here as a decode error.
   local decode_err status=0
-  decode_err=$(ffmpeg -v error -i "$file" -f null - 2>&1) || status=$?
+  decode_err=$(ffmpeg -nostdin -v error -i "$file" -f null - 2>&1) || status=$?
   decode_err=$(grep -v 'non monotonically increasing dts' <<<"$decode_err")
   if (( status != 0 )); then
     log "    reject: decode failed"
@@ -373,8 +376,9 @@ _verify_audio() {
 }
 
 # attempt to download a single YouTube id, verify, and report the path of the
-# saved file via stdout. returns nonzero on any failure (caller deletes nothing
-# extra; this fn cleans up its own partials on failure).
+# saved file via stdout. returns 1 when the candidate was fetched and failed a
+# check, 2 when yt-dlp could not fetch it at all (bot check, 403, 429, network)
+# — that is no verdict on the song. cleans up its own partials either way.
 _try_candidate() {
   local vid="$1" target_base="$2" length_sec="$3" cand_sec="${4:-0}" score="${5:-0}"
   local out_template="${target_base}.%(ext)s"
@@ -400,7 +404,7 @@ _try_candidate() {
   yt-dlp --cache-dir "$YTDLP_CACHE" "${args[@]}" --output "$out_template" "$url" 2>>"$LOG_FILE" || rc=$?
   if (( rc != 0 )); then
     rm -f "${target_base}".*part 2>/dev/null || true
-    return 1
+    return 2
   fi
 
   # find the produced file (extension may vary when QUALITY=best)
@@ -488,21 +492,32 @@ _download() {
   mkdir -p "$target_dir"
 
   # try top-N pick candidates
-  local tried=0 saved_path="" picked_id="" picked_score=""
-  while IFS=$'\t' read -r flag score vid dur up _tit; do
+  # the rows arrive on fd 3, not stdin, so nothing run inside the loop can eat them
+  local tried=0 fetch_failed=0 rc saved_path="" picked_id="" picked_score=""
+  while IFS=$'\t' read -r -u 3 flag score vid dur up _tit; do
     [[ "$flag" != "pick" ]] && break
     [[ "$tried" -ge "$MAX_CANDIDATES" ]] && break
     ((tried++))
     log "  attempt $tried: $vid (score $score, ${dur}s, $up)"
-    if saved_path=$(_try_candidate "$vid" "$target_base" "$length_sec" "$dur" "$score"); then
+    rc=0
+    saved_path=$(_try_candidate "$vid" "$target_base" "$length_sec" "$dur" "$score") || rc=$?
+    if (( rc == 0 )); then
       picked_id="$vid"
       picked_score="$score"
       break
     fi
+    (( rc == 2 )) && ((fetch_failed++))
     saved_path=""
-  done < <(printf '%s\n' "$candidates")
+  done 3< <(printf '%s\n' "$candidates")
 
   if [[ -z "$saved_path" ]]; then
+    # every attempt died before a check could run: youtube said no, the song did
+    # not. recorded as "error", which _history_has skips, so a later listen retries.
+    if (( tried > 0 && fetch_failed == tried )); then
+      log "  error: could not fetch any candidate (tried $tried)"
+      _history_append "$uri" "$artist" "$title" "error"
+      return 1
+    fi
     log "  rejected: no candidate met the bar (tried $tried)"
     _history_append "$uri" "$artist" "$title" "rejected"
     return 1

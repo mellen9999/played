@@ -207,7 +207,7 @@ When a track ends played-past-threshold, `played` asks YouTube for 10 candidates
 |---|---|---|
 | 40% | duration match | within ±5s of Spotify's reported length |
 | 25% | title match | clean artist + title; penalized ×0.5 for `remix`/`live`/`extended`/`demo` words not in the original |
-| 25% | uploader trust | `Topic` channels (label auto-uploads) > VEVO > known labels > random uploaders |
+| 25% | uploader trust | `Topic` channels (label auto-uploads) and the artist's own channel > VEVO > known labels > random uploaders |
 | 7%  | popularity | view count, broad bands |
 | 3%  | freshness | newer uploads slightly preferred |
 
@@ -247,7 +247,7 @@ History: `~/.local/state/played/history.tsv` — tab-separated, append-only:
 spotify_uri	artist	title	timestamp	status	source	score	bitrate
 ```
 
-`status` is one of: `ok`, `rejected` (no candidate met the bar), `no-candidates`, `failed`, `exists`, `diskfull`.
+`status` is one of: `ok`, `rejected` (no candidate met the bar), `error` (YouTube would not serve any candidate), `no-candidates`, `failed`, `exists`, `diskfull`. `error` and `no-candidates` are not verdicts: the next listen tries again.
 
 Dedupe compares songs, not strings: artist and title are lowercased and stripped of release
 noise (`(Official Audio)`, `[HD]`, `- 2009 Remaster`, `(Lyrics)` ...) before matching, both

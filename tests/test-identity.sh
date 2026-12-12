@@ -44,6 +44,14 @@ chk "" "Linkin Park" "Crawling (Live)" no
 chk "youtube:abc" "Nobody" "Nothing" has
 chk "youtube:zzz" "Duran Duran" "Ordinary World (Official Video)" has
 chk "" "Linkin Park" "Numb" no
+# youtube refusing to serve a file is no verdict on the song: those rows must not
+# block the next listen the way a real rejection does
+printf 'unknown\tSade\tThe Sweetest Taboo\t2026-01-01T00:00:00Z\terror\n' >> "$HISTORY_FILE"
+printf 'spotify:track:nc\tToto\tRosanna\t2026-01-01T00:00:00Z\tno-candidates\n' >> "$HISTORY_FILE"
+printf "unknown\tGenesis\tThat's All\t2026-01-01T00:00:00Z\trejected\n" >> "$HISTORY_FILE"
+chk "" "Sade" "The Sweetest Taboo" no
+chk "spotify:track:nc" "Toto" "Rosanna" no
+chk "" "Genesis" "That's All" has
 
 echo "existing file:"
 mkdir -p "$TMP/duran_duran"
