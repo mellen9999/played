@@ -50,10 +50,21 @@ def duration_score(want_sec: float, cand_sec) -> float:
     return 100.0 * (1.0 - delta / 60.0)
 
 
-def trust_score(uploader: str, channel: str) -> float:
+def _name_key(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def trust_score(uploader: str, channel: str, artist: str = "") -> float:
     u = (uploader or "").lower()
     c = (channel or "").lower()
     if u.endswith("- topic") or c.endswith("- topic"):
+        return 100.0
+    # the artist's own channel is as good a source as a Topic channel. its titles
+    # usually omit the artist, so without this an official upload scored just
+    # under the bar and lost to nothing. several credited artists: the first one.
+    lead = re.split(r",|&| feat\.? | ft\.? | x ", artist or "", maxsplit=1, flags=re.I)[0]
+    names = {_name_key(artist), _name_key(lead)} - {""}
+    if names & {_name_key(uploader), _name_key(channel)}:
         return 100.0
     if "vevo" in u or "vevo" in c:
         return 85.0
@@ -90,7 +101,7 @@ def freshness_score(ts) -> float:
 def score(c: dict, artist: str, title: str, length_sec: float) -> float:
     dur = duration_score(length_sec, c.get("duration"))
     tit = title_score(f"{artist} {title}", c.get("title") or "")
-    tru = trust_score(c.get("uploader") or "", c.get("channel") or "")
+    tru = trust_score(c.get("uploader") or "", c.get("channel") or "", artist)
     pop = popularity_score(c.get("view_count"))
     fre = freshness_score(c.get("release_timestamp") or c.get("timestamp"))
     return dur * 0.40 + tit * 0.25 + tru * 0.25 + pop * 0.07 + fre * 0.03

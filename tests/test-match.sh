@@ -46,4 +46,25 @@ assert "no length: Topic still wins" "abc123" "$top_nolen"
 high_thresh=$(printf '%s\n' "$fixture" | "$MATCH" --artist "Sam Davies" --title "Cosmos" --length-sec 240 --threshold 95 | head -1 | cut -f1)
 assert "high threshold rejects all" "skip" "$high_thresh"
 
+# an artist's own channel titles its uploads loosely, so the title overlap is
+# poor; with no length to lean on, this exact upload scored 57.9 and nothing was
+# saved. the artist's channel is as trustworthy as a Topic channel.
+own='{"id":"own111","title":"The Doobie Brothers - What a Fool Believes (Official Audio)","duration":227,"uploader":"The Doobie Brothers","view_count":900000}
+{"id":"fan222","title":"The Doobie Brothers: What A fool Believes (1979) Classic Rock","duration":228,"uploader":"2chann","view_count":900000}'
+row=$(printf '%s\n' "$own" | "$MATCH" --artist "The Doobie Brothers" --title "What a Fool Believes" --length-sec 0 --threshold 60 | head -1)
+assert "artist channel wins" "own111" "$(cut -f3 <<< "$row")"
+assert "artist channel is a pick" "pick" "$(cut -f1 <<< "$row")"
+fan=$(printf '%s\n' "$own" | "$MATCH" --artist "The Doobie Brothers" --title "What a Fool Believes" --length-sec 0 --threshold 60 | grep 'fan222' | cut -f1)
+assert "a stranger's upload gets no lift" "skip" "$fan"
+
+# several credited artists: the channel of the first one counts
+multi='{"id":"dp1","title":"Get Lucky (Official Audio)","duration":369,"uploader":"Daft Punk","view_count":100}'
+flag=$(printf '%s\n' "$multi" | "$MATCH" --artist "Daft Punk, Pharrell Williams, Nile Rodgers" --title "Get Lucky" --length-sec 369 --threshold 60 | cut -f1)
+assert "lead artist's channel counts" "pick" "$flag"
+
+# sharing a word with the artist is not being the artist
+near='{"id":"nr1","title":"Get Lucky (Official Audio)","duration":369,"uploader":"Daft Punk Fans","view_count":100}'
+flag=$(printf '%s\n' "$near" | "$MATCH" --artist "Daft Punk, Pharrell Williams, Nile Rodgers" --title "Get Lucky" --length-sec 369 --threshold 60 | cut -f1)
+assert "a lookalike channel is not the artist" "skip" "$flag"
+
 echo "all match tests passed"
