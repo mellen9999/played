@@ -3,7 +3,8 @@
 # https://github.com/mellen9999/played
 set -uo pipefail
 
-PLAYED_VERSION="0.2.2"
+PLAYED_VERSION="0.3.0"
+PLAYED_BUILD="dev"   # the commit, stamped by make install
 
 # ─── config ──────────────────────────────────────────────────────────────────
 
@@ -36,6 +37,8 @@ EMBED_COVER="${PLAYED_EMBED_COVER:-1}"
 POLL_INTERVAL="${PLAYED_POLL_INTERVAL:-3}"
 PLAYERS="${PLAYED_PLAYERS:-spotify spotifyd}"
 DRY_RUN="${PLAYED_DRY_RUN:-0}"
+# run with one argument, a sentence, when saves keep failing or songs sit unfetched
+ALERT_CMD="${PLAYED_ALERT_CMD:-}"
 # legacy v0.1 vars (still honored if set in config) — map to QUALITY=opus-compact
 AUDIO_FORMAT="${PLAYED_AUDIO_FORMAT:-opus}"
 AUDIO_QUALITY="${PLAYED_AUDIO_QUALITY:-128K}"
@@ -52,6 +55,11 @@ LOCK_FILE="$STATE_DIR/history.lock"
 DOWNLOAD_LOCK="$STATE_DIR/download.lock"
 WANTED_FILE="$MUSIC_DIR/.wanted"        # appended by phones (titan-hooks), never edited here
 WANTED_SEEN="$STATE_DIR/wanted.seen"
+HEARD_FILE="$STATE_DIR/heard.tsv"       # what this machine heard, in the same format
+HEARD_SEEN="$STATE_DIR/heard.seen"
+TRIES_FILE="$STATE_DIR/tries.tsv"       # line hash, epoch: one row per fetch that failed
+DAEMON_FILE="$STATE_DIR/daemon"         # build and pid of the running watcher
+DELETED_LOG="${PLAYED_DELETED_LOG:-${DELETED_LOG:-$MUSIC_DIR/.deleted.log}}"
 
 # ─── lib helpers (Python) ────────────────────────────────────────────────────
 
@@ -79,10 +87,11 @@ COVER_HELPER="$LIB_DIR/played-cover"
 
 _color() { [[ -t 1 ]] && printf '\033[%sm%s\033[0m' "$1" "$2" || printf '%s' "$2"; }
 log() {
-  local ts msg="$*"
-  ts="$(date '+%H:%M:%S')"
-  printf '[%s] %s\n' "$ts" "$msg" | tee -a "$LOG_FILE" >/dev/null
-  [[ -t 1 ]] && printf '[%s] %s\n' "$(_color 90 "$ts")" "$msg"
+  local ts
+  printf -v ts '%(%H:%M:%S)T' -1
+  printf '[%s] %s\n' "$ts" "$*" >> "$LOG_FILE" 2>/dev/null
+  [[ -t 1 ]] && printf '[%s] %s\n' "$(_color 90 "$ts")" "$*"
+  return 0
 }
 die() { log "fatal: $*" >&2; exit 1; }
 
@@ -105,6 +114,12 @@ _check_deps() {
 }
 
 # ─── sanitization ────────────────────────────────────────────────────────────
+
+# digits, or 0. a player's metadata and a synced list are outside input, and bash
+# evaluates whatever it is handed inside (( )) and [[ -gt ]] — commands included.
+_num() {
+  if [[ "${1:-}" =~ ^[0-9]{1,15}$ ]]; then printf '%d' "$((10#$1))"; else printf 0; fi
+}
 
 # strip filesystem-hostile and traversal-hostile chars; produce a safe path
 # component. Never empty (falls back to "_").
@@ -202,38 +217,64 @@ function key(s) {
   gsub(/[[(](19|20)[0-9][0-9] remaster(ed)?( version)?[])]/, " ", s)
   # release noise, word-bounded. separators are doubled first so that two
   # adjacent noise words each keep a boundary of their own to match on.
-  gsub(/[^a-z0-9]/, "&&", s)
+  gsub(/[\001-\057\072-\140\173-\177]/, "&&", s)
   gsub(/[^a-z0-9](official|audio|lyrics?|lyric[^a-z0-9]+video|visuali[sz]er|hq|hd|video|music[^a-z0-9]+video|explicit|clean|remaster(ed)?([^a-z0-9]+version|[^a-z0-9]+(19|20)[0-9][0-9])?)[^a-z0-9]/, " ", s)
-  gsub(/[^a-z0-9]/, "", s)
+  # ascii punctuation goes; bytes above it stay, or every title written in
+  # cyrillic, kana or hanzi collapses to "" and they all become one song
+  gsub(/[\001-\057\072-\140\173-\177]/, "", s)
   return s
 }'
+
+# rows that are no verdict on the song: a later listen may try again
+# shellcheck disable=SC2016
+_OPEN_ROW='$5=="error" || $5=="no-candidates" || $5=="diskfull" || $5=="deleted"'
 
 _history_has() {
   local uri="$1" artist="$2" title="$3"
   if [[ -n "$uri" && "$uri" != "unknown" ]]; then
-    awk -F'\t' -v u="$uri" '$1==u && $5!="error" && $5!="no-candidates" {found=1; exit} END{exit !found}' "$HISTORY_FILE" && return 0
+    awk -F'\t' -v u="$uri" "$_OPEN_ROW"' { next } $1==u {found=1; exit} END{exit !found}' "$HISTORY_FILE" && return 0
   fi
   awk -F'\t' -v a="$artist" -v t="$title" "$_KEY_AWK"'
     BEGIN { ka = key(a); kt = key(t) }
-    $5!="error" && $5!="no-candidates" && key($2)==ka && key($3)==kt { found=1; exit }
+    '"$_OPEN_ROW"' { next }
+    key($2)==ka && key($3)==kt { found=1; exit }
     END { exit !found }' "$HISTORY_FILE"
 }
 
-# a file already in the artist folder that is this song under any spelling:
-# played's own lowercase name, a mixed-case copy, or a legacy "artist - title
-# (official audio).opus" — that prefix is only dropped when it names this artist.
-# prints the path of the first match.
-_existing_file() {
-  local dir="$1" artist="$2" title="$3"
-  [[ -d "$dir" ]] || return 0
-  find "$dir" -maxdepth 1 -type f ! -name '.*' -printf '%f\n' 2>/dev/null |
-  awk -v a="$artist" -v t="$title" -v d="$dir" "$_KEY_AWK"'
+# file names on stdin → the first that is this song under any spelling: played's
+# own lowercase name, a mixed-case copy, or a legacy "artist - title (official
+# audio).opus" — that prefix is only dropped when it names this artist.
+_match_name() {
+  awk -v a="$1" -v t="$2" "$_KEY_AWK"'
     BEGIN { ka = key(a); kt = key(t) }
     { n = $0; sub(/\.[^.]+$/, "", n)
-      if (key(n) == kt) { print d "/" $0; exit }
+      if (key(n) == kt) { print; exit }
       if (match(n, / - |_-_/)) {
         p = substr(n, 1, RSTART - 1); m = substr(n, RSTART + RLENGTH)
-        if (index(key(p), ka) && key(m) == kt) { print d "/" $0; exit } } }'
+        if (index(key(p), ka) && key(m) == kt) { print; exit } } }'
+}
+
+# the path of a file already in the artist folder that is this song
+_existing_file() {
+  local dir="$1" artist="$2" title="$3" name
+  [[ -d "$dir" ]] || return 0
+  name=$(find "$dir" -maxdepth 1 -type f ! -name '.*' -printf '%f\n' 2>/dev/null |
+    _match_name "$artist" "$title")
+  [[ -z "$name" ]] || printf '%s\n' "$dir/$name"
+}
+
+# a song deleted on purpose stays deleted. whatever removes a file from the
+# library appends a line ending in its path to DELETED_LOG — `played delete`
+# does, so can a file manager or a phone. only the artist folder and the file
+# name are read, so the path may be another machine's.
+_deleted_has() {
+  local dir="${1##*/}" artist="$2" title="$3" name
+  [[ -r "$DELETED_LOG" ]] || return 1
+  name=$(awk -v d="$dir" "$_KEY_AWK"'
+    BEGIN { kd = key(d) }
+    { n = split($0, p, "/"); if (n > 1 && key(p[n-1]) == kd) print p[n] }' "$DELETED_LOG" |
+    _match_name "$artist" "$title")
+  [[ -n "$name" ]]
 }
 
 _history_append() {
@@ -268,13 +309,17 @@ _target_path() {
 
 # search YouTube and emit one tab-separated row per scored candidate, sorted desc:
 #   <pick|skip>\t<score>\t<id>\t<duration>\t<uploader>\t<title>
+# returns 1 when youtube answered with nothing, 2 when it did not answer at all
 _search_and_score() {
   local artist="$1" title="$2" length_sec="$3"
   local query="$artist $title"
-  local json
+  local json rc=0
   json=$(yt-dlp --cache-dir "$YTDLP_CACHE" --dump-json --flat-playlist --no-warnings --quiet \
-    "ytsearch${SEARCH_LIMIT}:$query" 2>/dev/null)
-  [[ -z "$json" ]] && return 1
+    "ytsearch${SEARCH_LIMIT}:$query" 2>/dev/null) || rc=$?
+  if [[ -z "$json" ]]; then
+    (( rc )) && return 2
+    return 1
+  fi
 
   if [[ -x "$MATCH_HELPER" ]]; then
     printf '%s\n' "$json" | "$MATCH_HELPER" \
@@ -381,7 +426,8 @@ _verify_audio() {
 # — that is no verdict on the song. cleans up its own partials either way.
 _try_candidate() {
   local vid="$1" target_base="$2" length_sec="$3" cand_sec="${4:-0}" score="${5:-0}"
-  local out_template="${target_base}.%(ext)s"
+  # a literal % in a title would be read as a yt-dlp template field
+  local out_template="${target_base//%/%%}.%(ext)s"
   local url="https://www.youtube.com/watch?v=$vid"
   local rc=0 tol
   tol=$(_tolerance_for "$score")
@@ -432,10 +478,16 @@ _try_candidate() {
   return 0
 }
 
+# fetch one song. returns
+#   0  it is in the library: saved now, already there, or settled before
+#   1  there is a verdict against it: rejected, deleted, nothing on youtube
+#   2  nothing could be decided — youtube refusing, no network, disk full —
+#      and it is worth another try later
+#   3  dry run, nothing attempted
 _download() {
-  local artist="$1" title="$2" uri="${3:-}" album="${4:-}" track_num="${5:-}" length_us="${6:-0}"
-  # serialize concurrent downloads (rapid track changes, or `played download`
-  # racing the watch daemon). flock fd is held for the whole download.
+  local artist="$1" title="$2" uri="${3:-}" album="${4:-}" track_num="${5:-}" length_us="${6:-0}" art_url="${7:-}"
+  # serialize concurrent downloads (the queue, `played wanted`, `played download`).
+  # flock fd is held for the whole download.
   (
   flock -x 9
   local clean_title search target target_base target_dir avail_mb length_sec
@@ -457,18 +509,28 @@ _download() {
     _history_append "$uri" "$artist" "$title" "exists"
     return 0
   fi
+  if _deleted_has "$target_dir" "$artist" "$title"; then
+    log "skip (deleted): $search"
+    _history_append "$uri" "$artist" "$title" "deleted"
+    return 1
+  fi
 
   avail_mb=$(df -BM --output=avail "$MUSIC_DIR" 2>/dev/null | tail -1 | tr -dc '0-9')
   if [[ -n "$avail_mb" && "$avail_mb" -lt 200 ]]; then
     log "skip (disk full, ${avail_mb}MB free): $search"
     _history_append "$uri" "$artist" "$title" "diskfull"
-    return 1
+    return 2
   fi
 
   log "search: $search ${length_sec:+(${length_sec}s)}"
 
-  local candidates
-  candidates=$(_search_and_score "$artist" "$title" "$length_sec")
+  local candidates rc=0
+  candidates=$(_search_and_score "$artist" "$title" "$length_sec") || rc=$?
+  if (( rc == 2 )); then
+    log "  error: youtube did not answer the search"
+    _history_append "$uri" "$artist" "$title" "error"
+    return 2
+  fi
   if [[ -z "$candidates" ]]; then
     log "  no candidates"
     _history_append "$uri" "$artist" "$title" "no-candidates"
@@ -476,7 +538,7 @@ _download() {
   fi
 
   # show top 3 for visibility
-  local shown=0
+  local shown=0 row
   while IFS= read -r row; do
     [[ -z "$row" ]] && continue
     log "  $row"
@@ -486,21 +548,29 @@ _download() {
 
   if (( DRY_RUN )); then
     log "[dry-run] no download performed"
-    return 0
+    return 3
   fi
 
-  mkdir -p "$target_dir"
+  # built in a staging dir and moved into the library whole — verified, tagged,
+  # with its cover — so a sync never ships a half-made file, and a kill mid-way
+  # leaves nothing behind that looks like a song
+  local stage="$STATE_DIR/staging" stage_base
+  mkdir -p "$target_dir" "$stage"
+  stage_base="$stage/${target_base##*/}"
+  # the lock is ours, so anything still in there was left by a killed download
+  rm -f "${stage:?}"/* 2>/dev/null || true
 
   # try top-N pick candidates
   # the rows arrive on fd 3, not stdin, so nothing run inside the loop can eat them
-  local tried=0 fetch_failed=0 rc saved_path="" picked_id="" picked_score=""
+  local tried=0 fetch_failed=0 saved_path="" picked_id="" picked_score=""
+  local flag score vid dur up _tit
   while IFS=$'\t' read -r -u 3 flag score vid dur up _tit; do
     [[ "$flag" != "pick" ]] && break
     [[ "$tried" -ge "$MAX_CANDIDATES" ]] && break
     ((tried++))
     log "  attempt $tried: $vid (score $score, ${dur}s, $up)"
     rc=0
-    saved_path=$(_try_candidate "$vid" "$target_base" "$length_sec" "$dur" "$score") || rc=$?
+    saved_path=$(_try_candidate "$vid" "$stage_base" "$length_sec" "$dur" "$score") || rc=$?
     if (( rc == 0 )); then
       picked_id="$vid"
       picked_score="$score"
@@ -512,11 +582,11 @@ _download() {
 
   if [[ -z "$saved_path" ]]; then
     # every attempt died before a check could run: youtube said no, the song did
-    # not. recorded as "error", which _history_has skips, so a later listen retries.
+    # not. recorded as "error", which _history_has skips, and the queue keeps it.
     if (( tried > 0 && fetch_failed == tried )); then
       log "  error: could not fetch any candidate (tried $tried)"
       _history_append "$uri" "$artist" "$title" "error"
-      return 1
+      return 2
     fi
     log "  rejected: no candidate met the bar (tried $tried)"
     _history_append "$uri" "$artist" "$title" "rejected"
@@ -526,7 +596,7 @@ _download() {
   _retag "$saved_path" "$artist" "$title" "$album" "$track_num" "$uri"
 
   if (( EMBED_COVER )) && [[ -x "$COVER_HELPER" ]]; then
-    _embed_cover "$saved_path" "$album" "$artist" || true
+    _embed_cover "$saved_path" "$art_url" "$artist" "$clean_title" "$length_sec" || true
   fi
 
   local bitrate
@@ -534,31 +604,37 @@ _download() {
     -of default=nw=1:nk=1 "$saved_path" 2>/dev/null | head -1)
   # fall back to filesize/duration if format-level bitrate missing
   if [[ -z "$bitrate" || "$bitrate" == "N/A" ]]; then
-    local sz dur
+    local sz secs
     sz=$(stat -c %s "$saved_path" 2>/dev/null || echo 0)
-    dur=$(ffprobe -v error -show_entries format=duration \
+    secs=$(ffprobe -v error -show_entries format=duration \
       -of default=nw=1:nk=1 "$saved_path" 2>/dev/null)
-    if [[ -n "$dur" && "$sz" -gt 0 ]]; then
-      bitrate=$(awk -v s="$sz" -v d="$dur" 'BEGIN{printf "%d", s*8/d}')
+    if [[ -n "$secs" && "$sz" -gt 0 ]]; then
+      bitrate=$(awk -v s="$sz" -v d="$secs" 'BEGIN{printf "%d", s*8/d}')
     fi
+  fi
+
+  local final="$target_dir/${saved_path##*/}"
+  if ! mv -f -- "$saved_path" "$final"; then
+    rm -f -- "$saved_path"
+    log "  error: could not move the file into $target_dir"
+    _history_append "$uri" "$artist" "$title" "diskfull"
+    return 2
   fi
 
   _history_append "$uri" "$artist" "$title" "ok" \
     "youtube:$picked_id" "$picked_score" "$bitrate"
-  log "✓ saved: ${saved_path##*/} (${bitrate:-?} bps)"
+  log "✓ saved: ${final##*/} (${bitrate:-?} bps)"
   ) 9>"$DOWNLOAD_LOCK"
 }
 
+# the picture travels with the song from the moment it was heard; one that
+# arrives without (a phone, a list) is looked up in a public catalog. the live
+# player is never asked: by the time a song is saved it is playing another.
 _embed_cover() {
-  local file="$1" album="$2" artist="$3"
-  local arturl="" player cache_key
-  if player=$(_get_player); then
-    arturl=$(playerctl -p "$player" metadata mpris:artUrl 2>/dev/null || true)
-  fi
-  cache_key=$(printf '%s_%s' "$album" "$artist" | sha1sum | cut -c1-16)
-  "$COVER_HELPER" "$file" --mpris-url "$arturl" --cache-key "$cache_key" \
-    >>"$LOG_FILE" 2>&1 || return 1
-  log "    cover embedded"
+  local file="$1" art="$2" artist="$3" title="$4" length_sec="$5" src
+  src=$("$COVER_HELPER" "$file" --art-url "$art" --artist "$artist" --title "$title" \
+    --length-sec "$length_sec" 2>>"$LOG_FILE") || return 1
+  log "    cover embedded (${src:-?})"
 }
 
 # override yt-dlp's youtube-derived tags with MPRIS canonical metadata.
@@ -571,7 +647,7 @@ _retag() {
               -metadata:s:a:0 "artist=$artist"
               -metadata:s:a:0 "title=$(_clean_title "$title")")
   [[ -n "$album" ]] && args+=(-metadata:s:a:0 "album=$album")
-  [[ -n "$track_num" ]] && args+=(-metadata:s:a:0 "track=$track_num")
+  [[ -n "$track_num" && "$track_num" != 0 ]] && args+=(-metadata:s:a:0 "track=$track_num")
   [[ -n "$uri" && "$uri" != "unknown" ]] && args+=(-metadata:s:a:0 "comment=$uri")
   if ffmpeg -y "${args[@]}" "$tmp" >/dev/null 2>&1; then
     mv "$tmp" "$file"
@@ -582,10 +658,18 @@ _retag() {
 
 # ─── player / track filtering ────────────────────────────────────────────────
 
-_get_player() {
-  local p
+# one playerctl call answers everything about the player. fields are split on
+# the unit separator, which no title contains.
+_POLL_FMT=$'{{status}}\x1f{{xesam:url}}\x1f{{xesam:artist}}\x1f{{xesam:title}}\x1f{{mpris:length}}\x1f{{xesam:album}}\x1f{{xesam:trackNumber}}\x1f{{mpris:artUrl}}'
+
+# the first running player in PLAYERS: its name, then the fields above
+_poll() {
+  local p out
   for p in $PLAYERS; do
-    playerctl -p "$p" status >/dev/null 2>&1 && { printf '%s' "$p"; return 0; }
+    out=$(playerctl -p "$p" metadata --format "$_POLL_FMT" 2>/dev/null) || continue
+    [[ -n "$out" ]] || continue
+    printf '%s\x1f%s' "$p" "$out"
+    return 0
   done
   return 1
 }
@@ -599,94 +683,235 @@ _track_eligible() {
   # podcast
   [[ "$uri" == spotify:episode:* ]] && return 1
   # too short (raw ms threshold avoids 80% of 20s == 16s gotcha)
-  local min_us=$((MIN_DURATION_SEC * 1000000))
+  local min_us=$((MIN_DURATION_SEC * 1000000)) max_us=$((MAX_DURATION_SEC * 1000000))
   [[ "$length_us" -gt 0 && "$length_us" -lt "$min_us" ]] && return 1
+  # too long: a dj set or a continuous mix, not a song
+  [[ "$max_us" -gt 0 && "$length_us" -gt "$max_us" ]] && return 1
+  return 0
+}
+
+# ─── queue ───────────────────────────────────────────────────────────────────
+
+# a song that passed the listen bar is written down first and fetched second, so
+# a restart, a dead network or youtube saying no costs nothing: the line waits.
+# same format as the phone's list (see `wanted`), plus what this machine knows:
+#   utc-time, player, artist, title, album, duration-ms, art-url, uri, track-no
+_heard_append() {
+  local src="$1" artist="$2" title="$3" album="$4" length_us="$5" art="$6" uri="$7" track="$8"
+  local f ts
+  for f in src artist title album art uri; do
+    printf -v "$f" '%s' "${!f//[[:cntrl:]]/ }"
+  done
+  ts=$(date -u +%FT%TZ)
+  (
+    flock -x 9
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "$src" "$artist" "$title" "$album" \
+      "$((length_us / 1000))" "$art" "$uri" "$track" >> "$HEARD_FILE"
+  ) 9>"$LOCK_FILE"
+}
+
+# the lines of LIST not yet settled in SEEN, each behind its hash. a line is
+# known by the hash of its text, so both files stay append-only.
+_unseen() {
+  [[ -r "$1" ]] || return 0
+  python3 - "$1" "$2" <<'PY'
+import hashlib, sys
+try:
+    seen = set(open(sys.argv[2]).read().split())
+except OSError:
+    seen = set()
+with open(sys.argv[1], "rb") as f:
+    for raw in f:
+        line = raw.rstrip(b"\n")
+        if not line:
+            continue
+        h = hashlib.sha256(line).hexdigest()[:16]
+        if h not in seen:
+            sys.stdout.buffer.write(h.encode() + b"\t" + line + b"\n")
+PY
+}
+
+# may a line whose fetch failed be tried now? prints due, wait or dead, then
+# the time of its first failure. the wait doubles from an hour up to a day; a
+# line still failing after 30 days is dropped — the next listen starts it over.
+_retry_state() {
+  [[ -s "$TRIES_FILE" ]] || { echo "due 0"; return 0; }
+  awk -F'\t' -v h="$1" -v now="$EPOCHSECONDS" '
+    $1 == h { n++; if (!first) first = $2; last = $2 }
+    END {
+      if (!n) { print "due 0"; exit }
+      w = 3600 * 2 ^ (n - 1); if (w > 86400) w = 86400
+      if (now - first > 30 * 86400) s = "dead"
+      else s = (now - last >= w) ? "due" : "wait"
+      print s, first }' "$TRIES_FILE"
+}
+
+# fetch what a list still owes. a line is settled once it has a real verdict; one
+# that could not be fetched stays for a later pass. two of those in a row means
+# it is not about the song — youtube is refusing or the network is gone — so stop.
+_drain() {
+  local list="$1" seen="$2"
+  [[ -r "$list" ]] || return 0
+  touch "$seen" "$TRIES_FILE"
+  (
+  flock -x 8
+  local h ts src artist title album dur_ms art uri track _rest
+  local state first length_us rc n=0 waiting=0 streak=0 oldest=0
+  while IFS=$'\x1f' read -r -u 3 h ts src artist title album dur_ms art uri track _rest; do
+    read -r state first < <(_retry_state "$h")
+    if [[ "$state" == "dead" ]]; then
+      log "gave up after 30 days: $artist — $title"
+      printf '%s\n' "$h" >> "$seen"
+      continue
+    fi
+    if (( first > 0 && (oldest == 0 || first < oldest) )); then oldest=$first; fi
+    if [[ "$state" == "wait" ]]; then ((waiting++)); continue; fi
+
+    length_us=$(( $(_num "$dur_ms") * 1000 ))
+    rc=0
+    if _track_eligible "$uri" "$artist" "$title" "$length_us"; then
+      log "wanted (${src:-?}): $artist — $title"
+      _download "$artist" "$title" "$uri" "$album" "$(_num "$track")" "$length_us" "$art" || rc=$?
+    else
+      log "wanted (filtered): $artist — $title"
+    fi
+    (( rc == 3 )) && continue
+    if (( rc == 2 )); then
+      ( flock -x 9; printf '%s\t%s\n' "$h" "$EPOCHSECONDS" >> "$TRIES_FILE" ) 9>"$LOCK_FILE"
+      (( oldest == 0 )) && oldest=$EPOCHSECONDS
+      ((waiting++))
+      if (( ++streak >= 2 )); then
+        log "two fetches in a row failed: stopping here, the rest waits"
+        break
+      fi
+      continue
+    fi
+    streak=0
+    printf '%s\n' "$h" >> "$seen"
+    ((n++))
+  done 3< <(_unseen "$list" "$seen" | tr '\t' '\037')
+  (( n )) && log "wanted: settled $n"
+  (( waiting )) && log "waiting: $waiting not fetched yet, will retry"
+  # rows past the 30-day limit have nothing left to say
+  if [[ -s "$TRIES_FILE" ]]; then
+    (
+      flock -x 9
+      awk -F'\t' -v min="$((EPOCHSECONDS - 31 * 86400))" '$2 >= min' "$TRIES_FILE" > "$TRIES_FILE.tmp" &&
+        mv "$TRIES_FILE.tmp" "$TRIES_FILE"
+    ) 9>"$LOCK_FILE"
+  fi
+  _health "$waiting" "$oldest"
+  ) 8>"$seen.lock"
+}
+
+# once a day per kind of trouble, so a broken box says so instead of quietly
+# saving nothing for weeks
+_alert() {
+  local stamp="$STATE_DIR/alert-$1" msg="$2"
+  [[ -n "$(find "$stamp" -mmin -1440 2>/dev/null)" ]] && return 0
+  : > "$stamp"
+  log "alert: $msg"
+  [[ -z "$ALERT_CMD" ]] && return 0
+  bash -c "$ALERT_CMD \"\$1\"" _ "$msg" >> "$LOG_FILE" 2>&1 || true
+}
+
+_health() {
+  local waiting="$1" oldest="$2" bad
+  # of the last 20 new songs that got a verdict, how many were turned away
+  bad=$(awk -F'\t' '$5 == "ok" || $5 == "rejected" { v[n++] = $5 }
+    END { if (n >= 20) for (i = n - 20; i < n; i++) if (v[i] == "rejected") b++; print b + 0 }' "$HISTORY_FILE")
+  if (( bad >= 10 )); then
+    _alert rejects "played: $bad of the last 20 new songs were rejected. run: played doctor"
+  fi
+  if (( waiting > 0 && oldest > 0 && EPOCHSECONDS - oldest > 86400 )); then
+    _alert stuck "played: $waiting songs have waited over a day to be fetched. run: played doctor"
+  fi
   return 0
 }
 
 # ─── watch loop ──────────────────────────────────────────────────────────────
 
+# the queue is drained beside the poller, never inside it
+_kick() { ( _drain "$HEARD_FILE" "$HEARD_SEEN" ) & }
+
 watch_loop() {
   _init_state
+  printf '%s\t%s\n' "$PLAYED_BUILD" "$$" > "$DAEMON_FILE"
   log "watching MPRIS (≥${THRESHOLD}% played → save as $AUDIO_FORMAT)"
 
-  local current_uri="" current_artist="" current_title=""
-  local current_length=0 current_album="" current_track_num=""
+  local cur="" src="" artist="" title="" album="" art="" uri="" track=0 length=0
   # real time spent listening to the current track, in µs. position can't be
   # trusted: a dj starts songs mid-way and a seek jumps it
-  local heard=0 last_tick=${EPOCHREALTIME/[.,]/} now dt
+  local heard=0 last_tick=${EPOCHREALTIME/[.,]/} now dt last_kick=0 stop=0 nap
+  local out identity split p status n_uri n_artist n_title n_length n_album n_track n_art
+  # a read that times out is a sleep without a process, and a signal cuts it short
+  exec {nap}<> <(:)
+  trap 'stop=1' TERM INT
 
   while true; do
-    local player
-    if ! player=$(_get_player); then
-      # player gone → flush last track
-      if [[ -n "$current_uri" && "$current_length" -gt 0 ]]; then
-        _maybe_download "$current_uri" "$current_artist" "$current_title" \
-                        "$heard" "$current_length" "$current_album" "$current_track_num"
-        current_uri=""
-        heard=0
-      fi
-      sleep "$POLL_INTERVAL"
-      continue
+    identity="" status="" n_art=""
+    if out=$(_poll); then
+      IFS=$'\x1f' read -r -d '' p status n_uri n_artist n_title n_length n_album n_track n_art <<< "$out" || true
+      n_art=${n_art%$'\n'}
+      # use uri as identity if available, else artist+title
+      identity="${n_uri:-$n_artist - $n_title}"
     fi
 
-    local uri artist title length album track_num status
-    uri=$(playerctl -p "$player" metadata xesam:url 2>/dev/null || true)
-    artist=$(playerctl -p "$player" metadata xesam:artist 2>/dev/null || true)
-    title=$(playerctl -p "$player" metadata xesam:title 2>/dev/null || true)
-    IFS=$'\t' read -r artist title < <(_split_channel "$artist" "$title")
-    length=$(playerctl -p "$player" metadata mpris:length 2>/dev/null || echo 0)
-    album=$(playerctl -p "$player" metadata xesam:album 2>/dev/null || true)
-    track_num=$(playerctl -p "$player" metadata xesam:trackNumber 2>/dev/null || true)
-
-    # use uri as identity if available, else artist+title
-    local identity="${uri:-$artist - $title}"
-
-    if [[ "$identity" != "$current_uri" ]]; then
-      # track changed → evaluate previous
-      if [[ -n "$current_uri" && "$current_length" -gt 0 ]]; then
-        _maybe_download "$current_uri" "$current_artist" "$current_title" \
-                        "$heard" "$current_length" "$current_album" "$current_track_num"
+    if [[ "$identity" != "$cur" ]]; then
+      # track changed, or the player went away → evaluate the previous one
+      _maybe_queue "$src" "$artist" "$title" "$heard" "$length" "$album" "$art" "$uri" "$track"
+      cur="$identity"
+      heard=0 length=0
+      if [[ -n "$identity" ]]; then
+        split=$(_split_channel "${n_artist//[[:cntrl:]]/ }" "${n_title//[[:cntrl:]]/ }")
+        artist=${split%%$'\t'*} title=${split#*$'\t'}
+        src="$p" uri="$n_uri" album="$n_album" art="$n_art"
+        length=$(_num "$n_length") track=$(_num "$n_track")
+        if _track_eligible "$uri" "$artist" "$title" "$length"; then
+          log "▶ $artist — $title"
+        else
+          log "▶ (filtered) $artist — $title"
+          length=0  # disables eval
+        fi
       fi
-      current_uri="$identity"
-      current_artist="$artist"
-      current_title="$title"
-      current_length="$length"
-      current_album="$album"
-      current_track_num="$track_num"
-      heard=0
-      if _track_eligible "$uri" "$artist" "$title" "$length"; then
-        log "▶ $artist — $title"
-      else
-        log "▶ (filtered) $artist — $title"
-        current_length=0  # disables eval
-      fi
+    elif [[ -n "$n_art" ]]; then
+      art="$n_art"  # a player may publish the picture a beat after the track
     fi
 
-    status=$(playerctl -p "$player" status 2>/dev/null || true)
     # cap each step so a suspend/resume can't count as listening
     now=${EPOCHREALTIME/[.,]/}
     dt=$((now - last_tick))
     last_tick=$now
     (( dt > POLL_INTERVAL * 3000000 )) && dt=$((POLL_INTERVAL * 3000000))
-    if [[ "$status" == "Playing" && "$current_length" -gt 0 ]]; then
+    if [[ "$status" == "Playing" && "$length" -gt 0 ]]; then
       heard=$((heard + dt))
     fi
 
-    sleep "$POLL_INTERVAL"
+    # on start, then hourly: whatever is still owed gets another try
+    if (( EPOCHSECONDS - last_kick >= 3600 )); then
+      last_kick=$EPOCHSECONDS
+      _kick
+    fi
+
+    read -r -t "$POLL_INTERVAL" -u "$nap" _ || true
+    if (( stop )); then
+      # stopping mid-song: what was heard still counts. it is fetched on the next start.
+      _maybe_queue "$src" "$artist" "$title" "$heard" "$length" "$album" "$art" "$uri" "$track" nokick
+      rm -f "$DAEMON_FILE"
+      exit 0
+    fi
   done
 }
 
-_maybe_download() {
-  local uri="$1" artist="$2" title="$3" heard="$4" length="$5"
-  local album="$6" track_num="$7"
+_maybe_queue() {
+  local src="$1" artist="$2" title="$3" heard="$4" length="$5"
+  local album="$6" art="$7" uri="$8" track="$9" kick="${10:-}"
   [[ "$length" -le 0 ]] && return
   local pct=$((heard * 100 / length))
   if (( pct >= THRESHOLD )); then
     log "heard ${pct}%: $artist — $title"
-    # spawn detached. _download takes DOWNLOAD_LOCK internally so
-    # concurrent calls serialize without stalling the MPRIS poller.
-    ( _download "$artist" "$title" "$uri" "$album" "$track_num" "$length" ) &
+    _heard_append "$src" "$artist" "$title" "$album" "$length" "$art" "$uri" "$track"
+    [[ -n "$kick" ]] || _kick
   else
     log "skipped (${pct}%): $artist — $title"
   fi
@@ -697,18 +922,14 @@ _maybe_download() {
 cmd_download() {
   _init_state
   _check_deps
-  local player
-  player=$(_get_player) || die "no MPRIS player active"
-  local uri artist title album track_num length
-  uri=$(playerctl -p "$player" metadata xesam:url 2>/dev/null || true)
-  artist=$(playerctl -p "$player" metadata xesam:artist 2>/dev/null || true)
-  title=$(playerctl -p "$player" metadata xesam:title 2>/dev/null || true)
-  IFS=$'\t' read -r artist title < <(_split_channel "$artist" "$title")
-  album=$(playerctl -p "$player" metadata xesam:album 2>/dev/null || true)
-  track_num=$(playerctl -p "$player" metadata xesam:trackNumber 2>/dev/null || true)
-  length=$(playerctl -p "$player" metadata mpris:length 2>/dev/null || echo 0)
+  local out split uri artist title length album track art
+  out=$(_poll) || die "no MPRIS player active"
+  IFS=$'\x1f' read -r -d '' _ _ uri artist title length album track art <<< "$out" || true
+  art=${art%$'\n'}
+  split=$(_split_channel "${artist//[[:cntrl:]]/ }" "${title//[[:cntrl:]]/ }")
+  artist=${split%%$'\t'*} title=${split#*$'\t'}
   [[ -z "$artist$title" ]] && die "no track metadata"
-  _download "$artist" "$title" "$uri" "$album" "$track_num" "$length"
+  _download "$artist" "$title" "$uri" "$album" "$(_num "$track")" "$(_num "$length")" "$art"
 }
 
 # ─── wanted list (tracks heard on another device) ────────────────────────────
@@ -724,82 +945,87 @@ cmd_download() {
 cmd_wanted() {
   _init_state
   _check_deps
-  local WANTED_FILE="$WANTED_FILE" WANTED_SEEN="$WANTED_SEEN"
+  local list="$WANTED_FILE" seen="$WANTED_SEEN"
   if [[ -n "${1:-}" ]]; then
     [[ -r "$1" ]] || die "cannot read list: $1"
-    WANTED_FILE=$(readlink -f -- "$1")
-    WANTED_SEEN="$STATE_DIR/wanted-$(printf '%s' "$WANTED_FILE" | sha256sum | cut -c1-12).seen"
+    list=$(readlink -f -- "$1")
+    seen="$STATE_DIR/wanted-$(printf '%s' "$list" | sha256sum | cut -c1-12).seen"
   fi
-  [[ -r "$WANTED_FILE" ]] || return 0
-  touch "$WANTED_SEEN"
-  local ts src artist title album dur_ms line h length_us n=0
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    [[ -z "$line" ]] && continue
-    h=$(printf '%s' "$line" | sha256sum | cut -c1-16)
-    grep -qxF "$h" "$WANTED_SEEN" && continue
-    IFS=$'\t' read -r ts src artist title album dur_ms <<< "$line"
-    length_us=$(( ${dur_ms:-0} * 1000 ))
-    if _track_eligible "" "$artist" "$title" "$length_us"; then
-      log "wanted (${src:-?}): $artist — $title"
-      _download "$artist" "$title" "" "$album" "" "$length_us" || true
-    else
-      log "wanted (filtered): $artist — $title"
-    fi
-    printf '%s\n' "$h" >> "$WANTED_SEEN"
-    ((n++))
-  done < "$WANTED_FILE"
-  (( n )) && log "wanted: settled $n"
-  return 0
+  _drain "$list" "$seen"
 }
 
 # ─── status ──────────────────────────────────────────────────────────────────
 
+# is the watcher alive, and is it the build that is installed?
+_daemon_state() {
+  local build="" pid=""
+  [[ -r "$DAEMON_FILE" ]] && IFS=$'\t' read -r build pid < "$DAEMON_FILE"
+  pid=$(_num "$pid")
+  if (( pid == 0 )) || ! kill -0 "$pid" 2>/dev/null; then
+    echo "stopped"
+  elif [[ "$build" != "$PLAYED_BUILD" ]]; then
+    echo "stale $build"
+  else
+    echo "running"
+  fi
+}
+
+# songs written down but not fetched yet
+_pending() {
+  local n
+  n=$(_unseen "$HEARD_FILE" "$HEARD_SEEN" | wc -l)
+  if _phone_list_watched; then
+    n=$((n + $(_unseen "$WANTED_FILE" "$WANTED_SEEN" | wc -l)))
+  fi
+  echo "$n"
+}
+
+# the phone's list is synced to every machine but fetched by one
+_phone_list_watched() {
+  command -v systemctl >/dev/null 2>&1 &&
+    systemctl --user is-active --quiet played-wanted.path 2>/dev/null
+}
+
 cmd_status() {
   _init_state
-  local saved failed total disk_used
-  saved=$(awk -F'\t' '$5=="ok"{c++} END{print c+0}' "$HISTORY_FILE")
-  failed=$(awk -F'\t' '$5=="failed"{c++} END{print c+0}' "$HISTORY_FILE")
-  total=$(wc -l < "$HISTORY_FILE")
-  disk_used=$(du -sh "$MUSIC_DIR" 2>/dev/null | cut -f1)
+  local state out c7 c30
 
-  echo "played v$PLAYED_VERSION"
+  echo "played $PLAYED_VERSION ($PLAYED_BUILD)"
   echo
-  echo "config:"
-  echo "  music dir:    $MUSIC_DIR"
-  echo "  listen pct:   ${THRESHOLD}%"
-  echo "  quality:      $QUALITY"
-  echo "  score min:    $SCORE_THRESHOLD"
-  echo "  dur tol:      ±${DURATION_TOLERANCE_SEC}s (±${DURATION_TOLERANCE_WIDE_SEC}s at score ≥${WIDE_MIN_SCORE})"
-  echo "  search top-N: $SEARCH_LIMIT"
-  echo "  players:      $PLAYERS"
-  echo "  lib dir:      ${LIB_DIR:-(unset, scoring disabled)}"
-  echo
-  echo "library:"
-  echo "  saved:      $saved"
-  echo "  failed:     $failed"
-  echo "  total log:  $total"
-  echo "  disk used:  ${disk_used:-?}"
-  echo
-
-  local player
-  if player=$(_get_player); then
-    local artist title length pos status pct=0
-    artist=$(playerctl -p "$player" metadata xesam:artist 2>/dev/null || echo "?")
-    title=$(playerctl -p "$player" metadata xesam:title 2>/dev/null || echo "?")
-    length=$(playerctl -p "$player" metadata mpris:length 2>/dev/null || echo 0)
-    status=$(playerctl -p "$player" status 2>/dev/null || echo "?")
-    pos=$(playerctl -p "$player" position 2>/dev/null || echo 0)
-    pos=$(awk -v p="$pos" 'BEGIN{printf "%.0f", p*1000000}')
-    [[ "$length" -gt 0 ]] && pct=$((pos * 100 / length))
-    echo "now playing ($status via $player):"
-    echo "  $artist — $title  [${pct}%]"
+  state=$(_daemon_state)
+  case "$state" in
+    running) echo "watcher:  running" ;;
+    stale*)  echo "watcher:  running an OLDER build (${state#stale }). restart it: systemctl --user restart played" ;;
+    *)       echo "watcher:  NOT running. start it: systemctl --user enable --now played" ;;
+  esac
+  if out=$(_poll); then
+    local p st artist title
+    IFS=$'\x1f' read -r -d '' p st _ artist title _ <<< "$out" || true
+    echo "playing:  $artist — $title ($st, $p)"
   else
-    echo "no MPRIS player active"
+    echo "playing:  nothing (watching: $PLAYERS)"
   fi
+  echo "music:    $MUSIC_DIR ($(du -sh "$MUSIC_DIR" 2>/dev/null | cut -f1) used, $(df -h --output=avail "$MUSIC_DIR" 2>/dev/null | tail -1 | tr -d ' ') free)"
+  echo "waiting:  $(_pending) heard but not fetched yet"
+  echo
 
+  # new songs are the ones that needed fetching; the rate is how many of those landed
+  c7=$(date -u -d "@$((EPOCHSECONDS - 7 * 86400))" +%FT%TZ)
+  c30=$(date -u -d "@$((EPOCHSECONDS - 30 * 86400))" +%FT%TZ)
+  awk -F'\t' -v c7="$c7" -v c30="$c30" '
+    { n["all", $5]++; if ($4 >= c30) n["30", $5]++; if ($4 >= c7) n["7", $5]++ }
+    function row(w, label,    saved, fresh) {
+      saved = n[w, "ok"] + n[w, "migrated"]; fresh = n[w, "ok"] + n[w, "rejected"]
+      printf "%-10s saved %d · already had %d · rejected %d · deleted by you %d", \
+        label, saved, n[w, "exists"], n[w, "rejected"], n[w, "deleted"]
+      if (fresh) printf "   (%d%% of new songs saved)", 100 * n[w, "ok"] / fresh
+      print ""
+    }
+    END { row("7", "7 days:"); row("30", "30 days:"); row("all", "all time:") }' "$HISTORY_FILE"
   echo
   echo "recent:"
-  tail -5 "$HISTORY_FILE" 2>/dev/null | awk -F'\t' '{printf "  [%s] %s — %s (%s)\n", $5, $2, $3, $4}'
+  tail -5 "$HISTORY_FILE" 2>/dev/null |
+    awk -F'\t' '{printf "  %s  %-9s %s — %s\n", substr($4, 1, 10), $5, $2, $3}'
 }
 
 # ─── history ─────────────────────────────────────────────────────────────────
@@ -810,6 +1036,10 @@ cmd_history() {
   case "$sub" in
     list)
       awk -F'\t' '{printf "[%s] %s — %s\n", $5, $2, $3}' "$HISTORY_FILE" | tail -50
+      ;;
+    rejected)
+      awk -F'\t' '$5=="rejected" {printf "%s  %s — %s\n", substr($4, 1, 10), $2, $3}' "$HISTORY_FILE" | tail -50
+      echo "give one another chance: played retry <words from the artist or title>"
       ;;
     search)
       shift
@@ -825,7 +1055,155 @@ cmd_history() {
   esac
 }
 
+# ─── delete / retry ──────────────────────────────────────────────────────────
+
+# remove a song from the library for good: the file goes, and its name goes in
+# the log that stops it being saved again — here or on any machine sharing the folder
+cmd_delete() {
+  _init_state
+  local file="${1:-}" root out split uri artist title
+  root=$(readlink -f -- "$MUSIC_DIR")
+  if [[ -z "$file" ]]; then
+    # no file named: the song playing now, in any player
+    local PLAYERS
+    PLAYERS="$(playerctl -l 2>/dev/null | tr '\n' ' ')"
+    out=$(_poll) || die "nothing is playing. name the file: played delete PATH"
+    IFS=$'\x1f' read -r -d '' _ _ uri artist title _ <<< "$out" || true
+    if [[ "$uri" == file://* ]]; then
+      file=$(python3 -c 'import sys, urllib.parse as u; print(u.unquote(u.urlparse(sys.argv[1]).path))' "$uri")
+    else
+      split=$(_split_channel "${artist//[[:cntrl:]]/ }" "${title//[[:cntrl:]]/ }")
+      artist=${split%%$'\t'*} title=${split#*$'\t'}
+      file=$(_existing_file "$(dirname "$(_target_path "$artist" "$title")")" "$artist" "$title")
+      [[ -n "$file" ]] || die "not in the library: $artist — $title"
+    fi
+  fi
+  file=$(readlink -f -- "$file")
+  [[ -f "$file" && "$file" == "$root"/* ]] || die "not a file in $MUSIC_DIR: ${1:-$file}"
+  (
+    flock -x 9
+    printf '%s %s\n' "$(date '+%F %R')" "$file" >> "$DELETED_LOG"
+  ) 9>"$LOCK_FILE"
+  rm -f -- "$file"
+  rmdir -- "$(dirname "$file")" 2>/dev/null || true
+  echo "deleted: ${file#"$root"/}"
+  echo "it will not be saved again. to undo: played retry <words from the artist or title>"
+  log "deleted: ${file#"$root"/}"
+}
+
+# give a song another chance: forget every verdict that stops it being fetched —
+# a rejection, a delete, a spent retry. matches on words from artist + title.
+cmd_retry() {
+  local force=0
+  [[ "${1:-}" == "--all" ]] && { force=1; shift; }
+  local q="${*:-}"
+  [[ -n "$q" ]] || die "usage: played retry [--all] <words from the artist or title>"
+  _init_state
+  touch "$HEARD_SEEN" "$WANTED_SEEN" "$TRIES_FILE"
+  (
+  flock -x 9
+  python3 - "$q" "$force" "$HISTORY_FILE" "$DELETED_LOG" "$TRIES_FILE" \
+    "$HEARD_FILE" "$HEARD_SEEN" "$WANTED_FILE" "$WANTED_SEEN" <<'PY'
+import hashlib, os, sys, unicodedata
+
+q, force, history, deleted, tries = sys.argv[1], sys.argv[2] == "1", *sys.argv[3:6]
+lists = [(sys.argv[i], sys.argv[i + 1]) for i in (6, 8)]
+
+
+def norm(s):
+    s = unicodedata.normalize("NFKD", s.casefold())
+    return "".join(c for c in s if c.isalnum())
+
+
+def lines(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read().split(b"\n")
+    except OSError:
+        return []
+
+
+def write(path, rows):
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(b"\n".join(rows))
+    os.replace(tmp, path)
+
+
+want = norm(q)
+if not want:
+    sys.exit("played: nothing to match in that query")
+
+hist = lines(history)
+dele = lines(deleted)
+hit_hist, hit_del, songs = [], [], {}
+for row in hist:
+    c = row.decode("utf-8", "replace").split("\t")
+    if len(c) >= 5 and c[4] in ("rejected", "ok", "exists", "migrated") and want in norm(c[1] + c[2]):
+        hit_hist.append(row)
+        songs[norm(c[1] + c[2])] = f"{c[1]} — {c[2]}"
+for row in dele:
+    path = row.decode("utf-8", "replace").rsplit("/", 2)
+    if len(path) == 3 and want in norm(path[1] + os.path.splitext(path[2])[0]):
+        hit_del.append(row)
+        songs.setdefault(norm(path[1] + os.path.splitext(path[2])[0]), f"{path[1]}/{path[2]}")
+
+unsee = []
+for lst, seen in lists:
+    for row in lines(lst):
+        c = row.decode("utf-8", "replace").split("\t")
+        if len(c) >= 4 and want in norm(c[2] + c[3]):
+            unsee.append((seen, hashlib.sha256(row).hexdigest()[:16]))
+            songs.setdefault(norm(c[2] + c[3]), f"{c[2]} — {c[3]}")
+
+if not songs:
+    sys.exit(f"played: nothing matches: {q}")
+if len(songs) > 5 and not force:
+    for s in list(songs.values())[:10]:
+        print("  " + s)
+    sys.exit(f"played: {len(songs)} songs match. be more specific, or: played retry --all {q}")
+
+drop = set(hit_hist)
+write(history, [r for r in hist if r not in drop])
+if hit_del:
+    drop = set(hit_del)
+    write(deleted, [r for r in dele if r not in drop])
+gone = {h.encode() for _, h in unsee}
+for seen in {s for s, _ in unsee}:
+    write(seen, [r for r in lines(seen) if r not in gone])
+write(tries, [r for r in lines(tries) if r.split(b"\t")[0] not in gone])
+
+for s in songs.values():
+    print("  " + s)
+print(f"forgot {len(hit_hist)} verdict(s), {len(hit_del)} delete(s); "
+      f"{len(unsee)} queued line(s) will be fetched on the next pass")
+PY
+  ) 9>"$LOCK_FILE"
+}
+
 # ─── init ────────────────────────────────────────────────────────────────────
+
+# the units ship sandboxed to ~/Music. a music dir anywhere else needs three
+# small overrides; write them here rather than leave them as homework.
+_write_dropins() {
+  command -v systemctl >/dev/null 2>&1 || return 0
+  local base="$XDG_CONFIG_HOME/systemd/user" music d
+  music=$(readlink -f -- "$MUSIC_DIR")
+  if [[ "$music" == "$(readlink -f -- "$HOME/Music")" ]]; then
+    for d in played.service.d played-wanted.service.d played-wanted.path.d; do
+      rm -f "$base/$d/music-dir.conf"
+    done
+  else
+    # systemd reads % as a specifier and splits on spaces
+    music="${music//%/%%}"
+    mkdir -p "$base/played.service.d" "$base/played-wanted.service.d" "$base/played-wanted.path.d"
+    printf '[Service]\nReadWritePaths="%s"\n' "$music" > "$base/played.service.d/music-dir.conf"
+    printf '[Service]\nReadWritePaths="%s"\n' "$music" > "$base/played-wanted.service.d/music-dir.conf"
+    printf '[Path]\nPathChanged=\nPathChanged=%s/.wanted\n' "$music" > "$base/played-wanted.path.d/music-dir.conf"
+    echo "service allowed to write: $MUSIC_DIR"
+  fi
+  systemctl --user daemon-reload 2>/dev/null || true
+}
 
 cmd_init() {
   _check_deps
@@ -847,16 +1225,18 @@ MAX_CANDIDATES=3          # max picks to try before giving up
 EMBED_COVER=1             # 1 = embed cover art via mutagen
 POLL_INTERVAL=3
 PLAYERS="spotify spotifyd"
+# ALERT_CMD="notify-send"  # run with one sentence when saves keep failing
 # DRY_RUN=1
 EOF
     echo "wrote $CONFIG_FILE"
   fi
   _init_state
+  _write_dropins
   echo "state dir: $STATE_DIR"
   echo
   echo "next steps:"
-  echo "  played watch                 # run in foreground"
-  echo "  systemctl --user enable --now played   # run as daemon"
+  echo "  systemctl --user enable --now played   # run in the background from now on"
+  echo "  played doctor                          # check everything is in place"
 }
 
 # ─── config show ─────────────────────────────────────────────────────────────
@@ -872,12 +1252,16 @@ cmd_config() {
       echo "QUALITY=$QUALITY"
       echo "SCORE_THRESHOLD=$SCORE_THRESHOLD"
       echo "DURATION_TOLERANCE_SEC=$DURATION_TOLERANCE_SEC"
+      echo "DURATION_TOLERANCE_WIDE_SEC=$DURATION_TOLERANCE_WIDE_SEC"
+      echo "WIDE_MIN_SCORE=$WIDE_MIN_SCORE"
       echo "SEARCH_LIMIT=$SEARCH_LIMIT"
       echo "MAX_CANDIDATES=$MAX_CANDIDATES"
       echo "EMBED_COVER=$EMBED_COVER"
       echo "POLL_INTERVAL=$POLL_INTERVAL"
       echo "PLAYERS=$PLAYERS"
+      echo "ALERT_CMD=$ALERT_CMD"
       echo "DRY_RUN=$DRY_RUN"
+      echo "DELETED_LOG=$DELETED_LOG"
       echo "STATE_DIR=$STATE_DIR"
       echo "LIB_DIR=$LIB_DIR"
       ;;
@@ -886,6 +1270,111 @@ cmd_config() {
       ;;
     *) die "unknown: config ${1:-}" ;;
   esac
+}
+
+# ─── doctor ──────────────────────────────────────────────────────────────────
+
+# every check says ok or what to type. nothing here changes anything.
+cmd_doctor() {
+  _init_state
+  local bad=0 cmd missing=() v age state n players p
+  _ok()   { printf '  ok    %s\n' "$1"; }
+  _warn() { printf '  warn  %s\n        → %s\n' "$1" "$2"; }
+  _fail() { printf '  FAIL  %s\n        → %s\n' "$1" "$2"; bad=1; }
+
+  echo "played $PLAYED_VERSION ($PLAYED_BUILD)"
+
+  for cmd in playerctl yt-dlp ffmpeg ffprobe flock python3 awk; do
+    command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+  done
+  if (( ${#missing[@]} )); then
+    _fail "missing programs: ${missing[*]}" "install them with your package manager (see README, install)"
+  else
+    _ok "programs installed"
+  fi
+
+  if [[ -x "$MATCH_HELPER" && -x "$COVER_HELPER" ]]; then
+    _ok "helpers found in $LIB_DIR"
+  else
+    _fail "helpers not found (matching and covers are off)" "reinstall: make user-install"
+  fi
+
+  if python3 -c 'import mutagen' 2>/dev/null; then
+    _ok "cover art support"
+  else
+    _warn "python mutagen missing: songs are saved without cover art" "install python-mutagen (debian: python3-mutagen)"
+  fi
+
+  v=$(yt-dlp --version 2>/dev/null || true)
+  if [[ "$v" =~ ^([0-9]{4})\.([0-9]{2})\.([0-9]{2}) ]]; then
+    age=$(( (EPOCHSECONDS - $(date -d "${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-${BASH_REMATCH[3]}" +%s 2>/dev/null || echo "$EPOCHSECONDS")) / 86400 ))
+    if (( age > 90 )); then
+      _warn "yt-dlp is $age days old; youtube breaks old builds" "update yt-dlp with your package manager"
+    else
+      _ok "yt-dlp is recent ($v)"
+    fi
+  fi
+
+  if [[ -n "$(yt-dlp --cache-dir "$YTDLP_CACHE" --dump-json --flat-playlist --no-warnings --quiet 'ytsearch1:music' 2>/dev/null)" ]]; then
+    _ok "youtube answers"
+  else
+    _fail "youtube does not answer a search" "check the network; if that is fine, update yt-dlp"
+  fi
+
+  if [[ -d "$MUSIC_DIR" && -w "$MUSIC_DIR" ]]; then
+    n=$(df -BM --output=avail "$MUSIC_DIR" 2>/dev/null | tail -1 | tr -dc '0-9')
+    if (( $(_num "$n") < 200 )); then
+      _fail "music dir is full (${n}MB free)" "free some space in $MUSIC_DIR"
+    else
+      _ok "music dir writable: $MUSIC_DIR"
+    fi
+  else
+    _fail "music dir missing or not writable: $MUSIC_DIR" "mkdir -p \"$MUSIC_DIR\""
+  fi
+
+  state=$(_daemon_state)
+  case "$state" in
+    running) _ok "watcher running, same build" ;;
+    stale*)  _fail "watcher runs an older build (${state#stale })" "systemctl --user restart played" ;;
+    *)       _fail "watcher not running" "systemctl --user enable --now played" ;;
+  esac
+
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user cat played >/dev/null 2>&1; then
+    # the unit may only write where it was told to
+    if [[ "$(readlink -f -- "$MUSIC_DIR")" == "$(readlink -f -- "$HOME/Music")" ]] ||
+       grep -qxF -- "$(readlink -f -- "$MUSIC_DIR")" \
+         < <(systemctl --user show played -p ReadWritePaths --value 2>/dev/null | tr ' ' '\n'); then
+      _ok "service may write to the music dir"
+    else
+      _fail "service is not allowed to write to $MUSIC_DIR" "played init"
+    fi
+  fi
+
+  if p=$(_poll); then
+    _ok "player seen: ${p%%$'\x1f'*}"
+  else
+    players=$(playerctl -l 2>/dev/null | tr '\n' ' ')
+    _ok "no watched player running right now (watching: $PLAYERS${players:+; also running: ${players% }})"
+  fi
+
+  n=$(_pending)
+  if (( n > 0 )); then
+    _warn "$n song(s) heard but not fetched yet" "they are retried on their own; see: tail $LOG_FILE"
+  else
+    _ok "nothing waiting to be fetched"
+  fi
+
+  n=$(awk -F'\t' '$5 == "ok" || $5 == "rejected" { v[n++] = $5 }
+    END { if (n >= 20) for (i = n - 20; i < n; i++) if (v[i] == "rejected") b++; print b + 0 }' "$HISTORY_FILE")
+  if (( n >= 10 )); then
+    _fail "$n of the last 20 new songs were rejected" "look at why: grep -B8 rejected: $LOG_FILE | tail -40"
+  else
+    _ok "recent saves look healthy"
+  fi
+
+  echo
+  if (( bad )); then echo "something needs fixing: run the → lines above"; return 1; fi
+  echo "all good"
 }
 
 # ─── help ────────────────────────────────────────────────────────────────────
@@ -897,12 +1386,15 @@ played v$PLAYED_VERSION — auto-archive music you actually listen to
 usage: played <command> [args]
 
   watch              run the daemon (default)
+  status (s)         what it is doing and how well it has been saving
+  doctor             check the whole setup; says what to type when something is off
   download (d)       download the currently-playing track now
+  delete (rm) [FILE] delete the playing song (or FILE) and never save it again
+  retry WORDS        give a rejected or deleted song another chance
   wanted (w) [FILE]  fetch tracks another device heard (MUSIC_DIR/.wanted), or any list in that format
-  status (s)         show daemon, library, and current-track state
-  history (h) [list|search QUERY|count]
+  history (h) [list|rejected|search QUERY|count]
   config (c) [show|edit]
-  init               create config + state dirs, check deps
+  init               create config + state dirs, set up the service for your music dir
   version
   help
 
@@ -920,11 +1412,14 @@ main() {
     watch|poll)  shift || true; _check_deps; watch_loop ;;
     download|d)  shift || true; cmd_download ;;
     wanted|w)    shift || true; cmd_wanted "$@" ;;
+    delete|rm)   shift || true; cmd_delete "$@" ;;
+    retry)       shift || true; cmd_retry "$@" ;;
     status|s)    shift || true; cmd_status ;;
+    doctor)      shift || true; cmd_doctor ;;
     history|h)   shift || true; cmd_history "$@" ;;
     config|c)    shift || true; cmd_config "$@" ;;
     init)        shift || true; cmd_init ;;
-    version|-V|--version) echo "played v$PLAYED_VERSION" ;;
+    version|-V|--version) echo "played v$PLAYED_VERSION ($PLAYED_BUILD)" ;;
     help|-h|--help) cmd_help ;;
     *) cmd_help; exit 1 ;;
   esac

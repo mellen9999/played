@@ -3,6 +3,8 @@ BINDIR  ?= $(PREFIX)/bin
 LIBDIR  ?= $(PREFIX)/lib/played
 UNITDIR ?= $(PREFIX)/lib/systemd/user
 DOCDIR  ?= $(PREFIX)/share/doc/played
+# the commit an installed copy was built from: `played version` shows it
+BUILD   := $(shell git describe --always --tags --dirty 2>/dev/null || echo release)
 
 .PHONY: all install uninstall lint test user-install user-uninstall
 
@@ -14,6 +16,7 @@ all:
 
 install:
 	install -Dm755 bin/played             $(DESTDIR)$(BINDIR)/played
+	sed -i 's/^PLAYED_BUILD=.*/PLAYED_BUILD="$(BUILD)"/' $(DESTDIR)$(BINDIR)/played
 	install -Dm755 lib/played-match       $(DESTDIR)$(LIBDIR)/played-match
 	install -Dm755 lib/played-cover       $(DESTDIR)$(LIBDIR)/played-cover
 	install -Dm644 systemd/played.service $(DESTDIR)$(UNITDIR)/played.service
@@ -27,11 +30,13 @@ install:
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/played
 	rm -rf $(DESTDIR)$(LIBDIR)
-	rm -f $(DESTDIR)$(UNITDIR)/played.service
+	rm -f $(DESTDIR)$(UNITDIR)/played.service $(DESTDIR)$(UNITDIR)/played-wanted.service
+	rm -f $(DESTDIR)$(UNITDIR)/played-wanted.path $(DESTDIR)$(UNITDIR)/played-wanted.timer
 	rm -rf $(DESTDIR)$(DOCDIR)
 
 user-install:
 	install -Dm755 bin/played             $(HOME)/.local/bin/played
+	sed -i 's/^PLAYED_BUILD=.*/PLAYED_BUILD="$(BUILD)"/' $(HOME)/.local/bin/played
 	install -Dm755 lib/played-match       $(HOME)/.local/lib/played/played-match
 	install -Dm755 lib/played-cover       $(HOME)/.local/lib/played/played-cover
 	install -Dm644 systemd/played.service $(HOME)/.config/systemd/user/played.service
@@ -43,7 +48,8 @@ user-install:
 user-uninstall:
 	rm -f $(HOME)/.local/bin/played
 	rm -rf $(HOME)/.local/lib/played
-	rm -f $(HOME)/.config/systemd/user/played.service
+	rm -f $(HOME)/.config/systemd/user/played.service $(HOME)/.config/systemd/user/played-wanted.service
+	rm -f $(HOME)/.config/systemd/user/played-wanted.path $(HOME)/.config/systemd/user/played-wanted.timer
 
 lint:
 	shellcheck -x bin/played
@@ -55,3 +61,5 @@ test:
 	bash tests/test-exists-check.sh
 	bash tests/test-identity.sh
 	bash tests/test-verify.sh
+	bash tests/test-cover.sh
+	bash tests/test-pipeline.sh

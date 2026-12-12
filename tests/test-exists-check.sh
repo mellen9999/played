@@ -6,6 +6,7 @@ set -euo pipefail
 PLAYED="$(dirname "$0")/../bin/played"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 eval "$(sed -n '/^_KEY_AWK=/,/^}'"'"'$/p' "$PLAYED")"
+eval "$(sed -n '/^_match_name() {/,/^}/p' "$PLAYED")"
 eval "$(sed -n '/^_existing_file() {/,/^}/p' "$PLAYED")"
 
 assert_eq() {

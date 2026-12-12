@@ -6,7 +6,10 @@ PLAYED="$(dirname "$0")/../bin/played"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 
 eval "$(sed -n '/^_KEY_AWK=/,/^}'"'"'$/p' "$PLAYED")"
+eval "$(grep '^_OPEN_ROW=' "$PLAYED")"
 eval "$(sed -n '/^_history_has() {/,/^}/p' "$PLAYED")"
+eval "$(sed -n '/^_deleted_has() {/,/^}/p' "$PLAYED")"
+eval "$(sed -n '/^_match_name() {/,/^}/p' "$PLAYED")"
 eval "$(sed -n '/^_existing_file() {/,/^}/p' "$PLAYED")"
 key() { awk -v s="$1" "$_KEY_AWK"'BEGIN{print key(s)}'; }
 
@@ -32,6 +35,12 @@ diff_ "Hanging On" "Hanging On (CRi Remix ⧸ Visualizer)"
 diff_ "Alive" "Alive - Radio Edit"
 same "1979" "1979 (Remastered 2012)"
 diff_ "1979" "Zero"
+# letters outside ascii are still letters: two titles in another script are two songs
+diff_ "Привет" "Пока"
+diff_ "坂本龍一" "久石譲"
+same "Привет" "привет (Official Audio)"
+diff_ "Beyoncé" "Beyonc"
+[[ -n "$(key "夜に駆ける")" ]] && echo "  ok   a kana title has a key" || { echo "  FAIL kana title keys to nothing"; fail=1; }
 
 echo "history:"
 HISTORY_FILE="$TMP/history.tsv"
@@ -52,6 +61,12 @@ printf "unknown\tGenesis\tThat's All\t2026-01-01T00:00:00Z\trejected\n" >> "$HIS
 chk "" "Sade" "The Sweetest Taboo" no
 chk "spotify:track:nc" "Toto" "Rosanna" no
 chk "" "Genesis" "That's All" has
+# a full disk and a delete are not verdicts either: free the space or undo the
+# delete and the song may come in
+printf 'unknown\tToto\tAfrica\t2026-01-01T00:00:00Z\tdiskfull\n' >> "$HISTORY_FILE"
+printf 'unknown\tToto\tHold the Line\t2026-01-01T00:00:00Z\tdeleted\n' >> "$HISTORY_FILE"
+chk "" "Toto" "Africa" no
+chk "" "Toto" "Hold the Line" no
 
 echo "existing file:"
 mkdir -p "$TMP/duran_duran"
@@ -68,5 +83,25 @@ touch "$TMP/duran_duran/Duran Duran, CRi - Rio (CRi Remix ⧸ Visualizer).opus" 
 ex "Rio" ""
 mkdir -p "$TMP/mxv"; touch "$TMP/mxv/MXV & mölly & Courtney Storm - Wander.mp3"
 got=$(_existing_file "$TMP/mxv" "MXV" "Wander"); [[ "${got##*/}" == "MXV & mölly & Courtney Storm - Wander.mp3" ]] && echo "  ok   collab prefix" || { echo "  FAIL collab prefix: $got"; fail=1; }
+
+echo "deleted log:"
+# a song deleted on purpose stays deleted — whatever machine wrote the line,
+# whatever the title looked like when it was heard again
+DELETED_LOG="$TMP/.deleted.log"
+del() { if _deleted_has "/music/$1" "$2" "$3"; then r=deleted; else r=no; fi; [[ "$r" == "$4" ]] && printf '  ok   %s — %s → %s\n' "$2" "$3" "$r" || { printf '  FAIL %s — %s → %s (want %s)\n' "$2" "$3" "$r" "$4"; fail=1; }; }
+del "terro" "terro" "Something New" no
+cat > "$DELETED_LOG" <<'EOF'
+2026-10-01 11:55 titan:/storage/emulated/0/Music/terro/something_new.opus
+2026-11-29 09:07 titan:/storage/emulated/0/Music/veha/Swimming - Mixed.opus
+2026-12-02 09:47 /home/someone/sync/music/britney_spears/gimme_more.opus
+not a path at all
+EOF
+del "terro" "terro" "Something New" deleted
+del "terro" "terro" "Something New (Official Audio)" deleted
+del "terro" "terro" "Something Else" no
+del "terro" "terro" "Something New (Live)" no
+del "veha" "Veha" "Swimming - Mixed" deleted
+del "britney_spears" "Britney Spears" "Gimme More" deleted
+del "someone_else" "Someone Else" "Gimme More" no
 
 [[ $fail == 0 ]] && echo "all ok" || { echo "FAILED"; exit 1; }
