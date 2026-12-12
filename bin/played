@@ -3,7 +3,7 @@
 # https://github.com/mellen9999/played
 set -uo pipefail
 
-PLAYED_VERSION="0.3.0"
+PLAYED_VERSION="0.3.1"
 PLAYED_BUILD="dev"   # the commit, stamped by make install
 
 # ─── config ──────────────────────────────────────────────────────────────────
@@ -209,7 +209,7 @@ _init_state() {
 # agree. live / remix / acoustic are kept: those are different recordings.
 # awk, so a thousand history rows cost one process.
 _KEY_AWK='
-function key(s) {
+function key(s,   k, noise) {
   s = " " tolower(s) " "; gsub(/_/, " ", s)
   gsub(/ - topic $/, " ", s)
   gsub(/#[a-z0-9]+/, " ", s)
@@ -217,10 +217,14 @@ function key(s) {
   gsub(/[[(](19|20)[0-9][0-9] remaster(ed)?( version)?[])]/, " ", s)
   # release noise, word-bounded. separators are doubled first so that two
   # adjacent noise words each keep a boundary of their own to match on.
-  gsub(/[\001-\057\072-\140\173-\177]/, "&&", s)
-  gsub(/[^a-z0-9](official|audio|lyrics?|lyric[^a-z0-9]+video|visuali[sz]er|hq|hd|video|music[^a-z0-9]+video|explicit|clean|remaster(ed)?([^a-z0-9]+version|[^a-z0-9]+(19|20)[0-9][0-9])?)[^a-z0-9]/, " ", s)
-  # ascii punctuation goes; bytes above it stay, or every title written in
-  # cyrillic, kana or hanzi collapses to "" and they all become one song
+  noise = "[^a-z0-9](official|audio|lyrics?|lyric[^a-z0-9]+video|visuali[sz]er|hq|hd|video|music[^a-z0-9]+video|explicit|clean|remaster(ed)?([^a-z0-9]+version|[^a-z0-9]+(19|20)[0-9][0-9])?)[^a-z0-9]"
+  # a song is its latin letters and digits: a curly quote, a long dash or an
+  # accent is spelled a different way by every service, so none of them count
+  k = s; gsub(/[^a-z0-9]/, "&&", k); gsub(noise, " ", k); gsub(/[^a-z0-9]/, "", k)
+  if (k != "") return k
+  # nothing latin in it: keep the other script, or every title written in
+  # cyrillic, kana or hanzi is "" and they all become one song
+  gsub(/[\001-\057\072-\140\173-\177]/, "&&", s); gsub(noise, " ", s)
   gsub(/[\001-\057\072-\140\173-\177]/, "", s)
   return s
 }'

@@ -35,11 +35,18 @@ diff_ "Hanging On" "Hanging On (CRi Remix ⧸ Visualizer)"
 diff_ "Alive" "Alive - Radio Edit"
 same "1979" "1979 (Remastered 2012)"
 diff_ "1979" "Zero"
-# letters outside ascii are still letters: two titles in another script are two songs
+# a name with nothing latin in it keeps its own script: two such titles are two songs
 diff_ "Привет" "Пока"
 diff_ "坂本龍一" "久石譲"
-same "Привет" "привет (Official Audio)"
-diff_ "Beyoncé" "Beyonc"
+same "夜に駆ける" "夜に駆ける (Official Audio)"
+same "Привет" "Привет [HD]"
+# every service spells punctuation and accents its own way: none of it counts
+same "Don't Stop Believin'" "Don’t Stop Believin’"
+same "Rüfüs Du Sol" "RÜFÜS DU SOL"
+same "Underwater" "Underwater ｜ Official Audio"
+same "Wake Me Up – Radio Edit" "Wake Me Up - Radio Edit"
+same "Beyoncé" "Beyoncé…"
+diff_ "Don’t Stop" "Don’t Go"
 [[ -n "$(key "夜に駆ける")" ]] && echo "  ok   a kana title has a key" || { echo "  FAIL kana title keys to nothing"; fail=1; }
 
 echo "history:"
