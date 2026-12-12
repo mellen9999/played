@@ -1,28 +1,45 @@
 #!/usr/bin/env python3
-"""embed cover art into an opus / m4a / webm audio file.
+"""embed cover art into an opus file.
 
-source priority: Cover Art Archive (MBID) → MPRIS artUrl → fail.
-caches normalized JPEG by --cache-key in $XDG_CACHE_HOME/played/covers.
+source: the art url the song was heard with → a catalog lookup by artist and
+title (deezer's public search) → none. a wrong cover is worse than no cover, so
+the lookup only takes an exact artist + title, and a length within 15 s.
+caches the normalized JPEG by source url in $XDG_CACHE_HOME/played/covers.
 
-usage: played-cover FILE [--mpris-url URL] [--mbid MBID] [--cache-key KEY]
+usage: played-cover FILE [--art-url URL] [--artist STR --title STR [--length-sec N]]
+prints the source used: player | catalog
 exits: 0 ok, 1 no-cover-found, 2 file-missing, 3 embed-failed
 """
 
 import argparse
 import base64
 import hashlib
+import json
 import os
-import shutil
+import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
 
-UA = "played/0.2.0 (https://github.com/mellen9999/played)"
+UA = "played (https://github.com/mellen9999/played)"
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "played" / "covers"
+CATALOG = os.environ.get("PLAYED_CATALOG_URL", "https://api.deezer.com/search")
+MAX_BYTES = 16 * 1024 * 1024
+
+# what a service bolts onto a title. live / remix / acoustic / extended are not
+# here: those are other recordings, and their art may differ.
+_NOISE = re.compile(
+    r"\b(official|audio|lyrics?|lyric video|visuali[sz]er|hq|hd|music video|video|explicit|clean"
+    r"|remaster(ed)?( version)?( (19|20)\d\d)?|(19|20)\d\d remaster(ed)?( version)?)\b")
+
+
+def _warn(msg: str) -> None:
+    sys.stderr.write(f"played-cover: {msg}\n")
 
 
 def _http_get(url: str, timeout: int = 10) -> Optional[bytes]:
@@ -31,9 +48,10 @@ def _http_get(url: str, timeout: int = 10) -> Optional[bytes]:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             if r.status != 200:
                 return None
-            return r.read()
+            data = r.read(MAX_BYTES + 1)
     except Exception:
         return None
+    return data if len(data) <= MAX_BYTES else None
 
 
 def _is_safe_local_path(p: Path) -> bool:
@@ -49,27 +67,24 @@ def _is_safe_local_path(p: Path) -> bool:
 
 
 def fetch(url: str, out_path: Path) -> bool:
-    if not url:
-        return False
     if url.startswith("file://"):
         src = Path(urllib.parse.unquote(url[7:]))
         if not src.is_file() or not _is_safe_local_path(src):
             return False
         try:
-            # cap at 16MB to defend against /dev/zero or huge files
+            # capped: defends against /dev/zero or huge files
             with src.open("rb") as f:
-                data = f.read(16 * 1024 * 1024)
-            out_path.write_bytes(data)
-            return out_path.stat().st_size > 0
+                data = f.read(MAX_BYTES)
         except OSError:
             return False
-    if url.startswith(("http://", "https://")):
-        data = _http_get(url)
-        if not data:
-            return False
-        out_path.write_bytes(data)
-        return True
-    return False
+    elif url.startswith(("http://", "https://")):
+        data = _http_get(url) or b""
+    else:
+        return False
+    if len(data) < 1024:
+        return False
+    out_path.write_bytes(data)
+    return True
 
 
 def _is_valid_image(p: Path) -> bool:
@@ -82,28 +97,85 @@ def _is_valid_image(p: Path) -> bool:
     except OSError:
         return False
     # JPEG: FF D8 FF; PNG: 89 50 4E 47; WebP: RIFF????WEBP
-    if head[:3] == b"\xff\xd8\xff":
-        return True
-    if head[:4] == b"\x89PNG":
-        return True
-    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
-        return True
-    return False
+    return (head[:3] == b"\xff\xd8\xff" or head[:4] == b"\x89PNG"
+            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"))
 
 
-def try_caa(mbid: str, out: Path) -> bool:
-    if not mbid:
-        return False
-    return fetch(f"https://coverartarchive.org/release-group/{mbid}/front-1200", out)
+def song_key(s: str) -> str:
+    """one spelling per song: accents folded, release noise dropped, letters and digits kept."""
+    s = unicodedata.normalize("NFKD", (s or "").casefold())
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    s = _NOISE.sub(" ", re.sub(r"[^\w]+", " ", s))
+    return "".join(c for c in s if c.isalnum())
+
+
+def pick_cover(results: list, artist: str, title: str, length_sec: float) -> Optional[str]:
+    """the image url of the first result that is this song, else None."""
+    lead = re.split(r",|&| feat\.? | ft\.? | x ", artist or "", maxsplit=1, flags=re.I)[0]
+    artists = {song_key(artist), song_key(lead)} - {""}
+    want = song_key(title)
+    if not artists or not want:
+        return None
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        album = r.get("album") or {}
+        url = album.get("cover_xl") or album.get("cover_big") or ""
+        # deezer hands out a grey placeholder for albums without art
+        if not url or not album.get("md5_image"):
+            continue
+        if song_key((r.get("artist") or {}).get("name") or "") not in artists:
+            continue
+        if want not in {song_key(r.get("title") or ""), song_key(r.get("title_short") or "")}:
+            continue
+        dur = r.get("duration") or 0
+        if length_sec > 0 and dur and abs(float(dur) - length_sec) > 15:
+            continue
+        return url
+    return None
+
+
+def catalog_cover(artist: str, title: str, length_sec: float) -> Optional[str]:
+    q = 'artist:"{}" track:"{}"'.format(artist.replace('"', ""), title.replace('"', ""))
+    body = _http_get(CATALOG + "?" + urllib.parse.urlencode({"q": q, "limit": 10}))
+    if not body:
+        return None
+    try:
+        results = json.loads(body).get("data") or []
+    except (ValueError, AttributeError):
+        return None
+    return pick_cover(results, artist, title, length_sec)
 
 
 def normalize_to_jpeg(in_path: Path, out_path: Path, max_dim: int = 1000) -> bool:
     cmd = [
-        "ffmpeg", "-y", "-loglevel", "error", "-i", str(in_path),
+        "ffmpeg", "-nostdin", "-y", "-loglevel", "error", "-i", str(in_path),
         "-vf", f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease",
-        "-q:v", "3", str(out_path),
+        "-frames:v", "1", "-q:v", "3", str(out_path),
     ]
     return subprocess.run(cmd, capture_output=True).returncode == 0
+
+
+def cached_jpeg(url: str) -> Optional[Path]:
+    """the normalized picture behind url, fetched once."""
+    if not url:
+        return None
+    cached = CACHE / (hashlib.sha1(url.encode()).hexdigest()[:16] + ".jpg")
+    # a corrupt cache entry (failed normalize from a prior run) is refetched,
+    # not embedded
+    if cached.exists() and not _is_valid_image(cached):
+        cached.unlink(missing_ok=True)
+    if cached.exists():
+        return cached
+    with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
+        tmp = Path(tf.name)
+    try:
+        if fetch(url, tmp) and normalize_to_jpeg(tmp, cached) and _is_valid_image(cached):
+            return cached
+        cached.unlink(missing_ok=True)
+        return None
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def embed(file_path: Path, image_path: Path) -> bool:
@@ -111,27 +183,23 @@ def embed(file_path: Path, image_path: Path) -> bool:
         from mutagen.flac import Picture
         from mutagen.oggopus import OggOpus
     except ImportError:
-        sys.stderr.write("played-cover: install python-mutagen for cover-art embedding\n")
+        _warn("install python-mutagen for cover-art embedding")
         return False
     try:
         f = OggOpus(str(file_path))
     except Exception:
-        # not an opus file; mutagen has containers for m4a/mp3/flac too,
-        # but v0.2 only embeds for opus output paths
+        # only opus output carries a cover
         return False
     pic = Picture()
     pic.type = 3  # cover (front)
     pic.mime = "image/jpeg"
-    pic.desc = "Cover"
+    pic.desc = ""
     pic.data = image_path.read_bytes()
-    pic.width = 0
-    pic.height = 0
-    pic.depth = 0
     f["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
     try:
         f.save()
     except Exception as e:
-        sys.stderr.write(f"played-cover: save failed: {e}\n")
+        _warn(f"save failed: {e}")
         return False
     return True
 
@@ -139,45 +207,26 @@ def embed(file_path: Path, image_path: Path) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("file")
-    ap.add_argument("--mpris-url", default="")
-    ap.add_argument("--mbid", default="")
-    ap.add_argument("--cache-key", default="")
+    ap.add_argument("--art-url", "--mpris-url", dest="art_url", default="")
+    ap.add_argument("--artist", default="")
+    ap.add_argument("--title", default="")
+    ap.add_argument("--length-sec", type=float, default=0.0)
+    ap.add_argument("--cache-key", default="", help=argparse.SUPPRESS)  # accepted for old callers, unused
     args = ap.parse_args()
 
     file_path = Path(args.file)
     if not file_path.exists():
         return 2
-
     CACHE.mkdir(parents=True, exist_ok=True)
 
-    key = args.cache_key or args.mbid or hashlib.sha1(
-        (args.mpris_url or str(file_path)).encode()
-    ).hexdigest()[:16]
-    cached = CACHE / f"{key}.jpg"
-
-    # if cache exists but is corrupt (failed normalize from a prior run),
-    # delete it so we re-fetch instead of embedding garbage.
-    if cached.exists() and not _is_valid_image(cached):
-        cached.unlink(missing_ok=True)
-
-    if not cached.exists():
-        with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
-            tmp = Path(tf.name)
-        try:
-            ok = try_caa(args.mbid, tmp) or fetch(args.mpris_url, tmp)
-            if not ok or tmp.stat().st_size < 1024:
-                return 1
-            if not normalize_to_jpeg(tmp, cached):
-                cached.unlink(missing_ok=True)
-                return 1
-            if not _is_valid_image(cached):
-                cached.unlink(missing_ok=True)
-                return 1
-        finally:
-            tmp.unlink(missing_ok=True)
-
-    if not embed(file_path, cached):
+    source, image = "player", cached_jpeg(args.art_url)
+    if image is None and args.artist and args.title:
+        source, image = "catalog", cached_jpeg(catalog_cover(args.artist, args.title, args.length_sec) or "")
+    if image is None:
+        return 1
+    if not embed(file_path, image):
         return 3
+    print(source)
     return 0
 
 
