@@ -1,7 +1,8 @@
 # played config — sourced as bash from ~/.config/played/config.sh
 # all keys are optional; defaults shown below.
 
-# where to save downloaded music
+# where to save downloaded music. after changing it run `played init`, which
+# lets the service write there, then `systemctl --user restart played`
 MUSIC_DIR="$HOME/Music"
 
 # percent of track that must be played to trigger a download
@@ -35,7 +36,9 @@ WIDE_MIN_SCORE=65
 SEARCH_LIMIT=10
 MAX_CANDIDATES=3
 
-# embed cover art via mutagen (requires python-mutagen)
+# embed cover art via mutagen (requires python-mutagen). the picture comes from
+# the player; a song without one (heard on a phone, fed from a list) is looked
+# up by artist + title in deezer's public catalog. 0 = no covers, no lookup.
 EMBED_COVER=1
 
 # MPRIS poll interval (seconds). higher = lower CPU, less precise pct.
@@ -43,6 +46,10 @@ POLL_INTERVAL=3
 
 # space-separated MPRIS player names, in priority order
 PLAYERS="spotify spotifyd"
+
+# a command run with one argument, a sentence, at most once a day, when 10 of
+# the last 20 new songs were rejected or songs have waited over a day to be fetched
+# ALERT_CMD="notify-send played"
 
 # uncomment to log decisions (with full candidate scores) without downloading
 # DRY_RUN=1
