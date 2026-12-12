@@ -718,9 +718,18 @@ cmd_download() {
 # album, duration-ms) and syncthing brings the file here. this side only reads
 # it; each line is settled once, tracked by a hash so the file stays append-only
 # on both ends and never conflicts.
+#
+# `played wanted FILE` settles any list in that format the same way — a batch of
+# tracks to fetch — and tracks it separately, so the phone's file stays the phone's.
 cmd_wanted() {
   _init_state
   _check_deps
+  local WANTED_FILE="$WANTED_FILE" WANTED_SEEN="$WANTED_SEEN"
+  if [[ -n "${1:-}" ]]; then
+    [[ -r "$1" ]] || die "cannot read list: $1"
+    WANTED_FILE=$(readlink -f -- "$1")
+    WANTED_SEEN="$STATE_DIR/wanted-$(printf '%s' "$WANTED_FILE" | sha256sum | cut -c1-12).seen"
+  fi
   [[ -r "$WANTED_FILE" ]] || return 0
   touch "$WANTED_SEEN"
   local ts src artist title album dur_ms line h length_us n=0
@@ -889,7 +898,7 @@ usage: played <command> [args]
 
   watch              run the daemon (default)
   download (d)       download the currently-playing track now
-  wanted (w)         fetch tracks another device heard (MUSIC_DIR/.wanted)
+  wanted (w) [FILE]  fetch tracks another device heard (MUSIC_DIR/.wanted), or any list in that format
   status (s)         show daemon, library, and current-track state
   history (h) [list|search QUERY|count]
   config (c) [show|edit]
@@ -910,7 +919,7 @@ main() {
   case "${1:-watch}" in
     watch|poll)  shift || true; _check_deps; watch_loop ;;
     download|d)  shift || true; cmd_download ;;
-    wanted|w)    shift || true; cmd_wanted ;;
+    wanted|w)    shift || true; cmd_wanted "$@" ;;
     status|s)    shift || true; cmd_status ;;
     history|h)   shift || true; cmd_history "$@" ;;
     config|c)    shift || true; cmd_config "$@" ;;

@@ -221,7 +221,7 @@ Tune `SCORE_THRESHOLD` to taste: 60 is permissive (more saves, more wrong matche
 |---|---|
 | `played watch` | run the daemon (default; usually invoked via systemd) |
 | `played download` | force-download the currently playing track |
-| `played wanted` | fetch tracks another device heard (see [from your phone](#from-your-phone)) |
+| `played wanted [FILE]` | fetch tracks another device heard (see [from your phone](#from-your-phone)); with `FILE`, settle any list in the same format |
 | `played status` | daemon state, library count, current track |
 | `played history` | list everything `played` has saved or skipped |
 | `played history search QUERY` | search history by artist or title |
